@@ -16,6 +16,10 @@
 #  Componente com `migrate_check` no pipeline.yml ganha um job a mais:
 #  aplica todas as migrations num MySQL descartavel do proprio runner e
 #  roda o comando de checagem. Nao toca homologacao nem producao.
+#
+#  Desde a v11, em MONOREPO, so builda o componente cujo codigo mudou no
+#  push, e so roda as migrations quando o schema mudou. Ver o bloco
+#  "Componentes alterados" no setup.
 # =====================================================================
 
 name: CI - Reusable (Build)
@@ -44,11 +48,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # ---- Componentes alterados (v11) --------------------------------
+      #
+      # Em dezembro de 2026 o ebcare gastou 1.963 dos 3.000 minutos/mes da
+      # org no CI: todo push buildava API e web e subia o MySQL das
+      # migrations, mas so 63% dos pushes mexiam na API, 47% no web, 33% no
+      # prisma/ e 27% em nenhuma aplicacao (docs, specs).
+      #
+      # Lista os arquivos alterados no push (before..sha). Quando nao da para
+      # saber -- branch nova, force-push que apagou o `before`, ou evento que
+      # nao e push --, ALTERADOS fica vazio e o setup builda tudo, como antes.
+      - name: Arquivos alterados no push
+        id: diff
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA:    ${{ github.sha }}
+          EVENTO: ${{ github.event_name }}
+        run: |
+          set -uo pipefail
+          : > "$RUNNER_TEMP/alterados.txt"
+          if [ "$EVENTO" != "push" ] || [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "diff=indisponivel" >> "$GITHUB_OUTPUT"; echo "Sem 'before' utilizavel: builda tudo."; exit 0
+          fi
+          if git fetch --no-tags --depth=1 origin "$BEFORE" 2>/dev/null \
+             && git diff --name-only "$BEFORE" "$SHA" > "$RUNNER_TEMP/alterados.txt"; then
+            echo "diff=ok" >> "$GITHUB_OUTPUT"
+            echo "Arquivos alterados ($(wc -l < "$RUNNER_TEMP/alterados.txt")):"; sed -n '1,200p' "$RUNNER_TEMP/alterados.txt"
+          else
+            echo "diff=indisponivel" >> "$GITHUB_OUTPUT"; echo "Nao foi possivel comparar com $BEFORE: builda tudo."
+          fi
+
       - name: Parse .github/pipeline.yml -> matrix
         id: props
         shell: bash
         env:
           DEFAULT_PYTHON: ${{ env.DEFAULT_PYTHON }}
+          DIFF:           ${{ steps.diff.outputs.diff }}
+          REF:            ${{ github.ref }}
         run: |
           set -euo pipefail
           [ -f .github/pipeline.yml ] || { echo "::error::.github/pipeline.yml nao encontrado"; exit 1; }
@@ -115,6 +152,16 @@ jobs:
                       # build quebra no COPY, nao no deploy.
                       'context': g(sub, 'context') or f'apps/{app}',
                       'migrate_check': g(sub, 'migrate_check'),
+                      # Caminhos que, alterados, disparam o build (v11).
+                      # Padrao: o proprio context e o Dockerfile do componente.
+                      # `ci_paths` substitui o padrao -- para app que depende de
+                      # pasta compartilhada fora do context.
+                      'ci_paths': sub.get('ci_paths') or [],
+                      'dockerfile': g(sub, 'dockerfile') or f'infra/docker/{app}/Dockerfile',
+                      # Caminhos que, alterados, disparam o job de migrations.
+                      # Padrao: <context>/prisma/ e o package.json/lock do
+                      # context (troca de versao do Prisma).
+                      'migrate_paths': sub.get('migrate_paths') or [],
                   })
           else:
               comp = g(cfg, 'componente')
@@ -132,7 +179,61 @@ jobs:
           if not items:
               print('::error::nenhum componente em .github/pipeline.yml', file=sys.stderr); sys.exit(1)
 
-          out.write(f"matrix={json.dumps({'include': items})}\n")
+          # ---- Filtro por componente alterado (v11) ------------------------
+          # So em monorepo. Repositorio de um componente builda sempre.
+          # Builda TUDO quando: nao ha diff; e push na main (rede de seguranca,
+          # ~10 por mes); ou mudou algo compartilhado (.github/, arquivo da
+          # raiz). Prefixo terminado em / casa a pasta; sem /, o arquivo exato.
+          def casa(arquivo, prefixos):
+              for p in prefixos:
+                  p = p.strip()
+                  if not p:
+                      continue
+                  if p in ('.', './'):
+                      return True
+                  if p.endswith('/'):
+                      if arquivo.startswith(p):
+                          return True
+                  elif arquivo == p or arquivo.startswith(p + '/'):
+                      return True
+              return False
+
+          alterados = []
+          if os.environ.get('DIFF') == 'ok':
+              alterados = [l.strip() for l in open(os.path.join(os.environ['RUNNER_TEMP'], 'alterados.txt')) if l.strip()]
+          na_main = os.environ.get('REF') == 'refs/heads/main'
+          compartilhado = [a for a in alterados if a.startswith('.github/') or '/' not in a]
+          filtrar = mono and os.environ.get('DIFF') == 'ok' and not na_main and not compartilhado
+
+          if not mono:
+              print('Repositorio de um componente: builda sempre.')
+          elif not filtrar:
+              motivo = ('push na main' if na_main else
+                        f'arquivo compartilhado alterado ({compartilhado[0]})' if compartilhado else
+                        'diff indisponivel')
+              print(f'Builda todos os componentes: {motivo}.')
+          else:
+              antes = [i['app'] for i in items]
+              filtrados = []
+              for i in items:
+                  pastas = i['ci_paths'] or [i['context'].rstrip('/') + '/', os.path.dirname(i['dockerfile']) + '/']
+                  if any(casa(a, pastas) for a in alterados):
+                      filtrados.append(i)
+              # Migrations: so se o schema (ou a versao do ORM) mudou.
+              for i in filtrados:
+                  if i['migrate_check']:
+                      ctx = i['context'].rstrip('/')
+                      mp = i['migrate_paths'] or [f'{ctx}/prisma/', f'{ctx}/package.json', f'{ctx}/package-lock.json']
+                      if not any(casa(a, mp) for a in alterados):
+                          print(f"{i['app']}: schema sem mudanca, pula as migrations.")
+                          i['migrate_check'] = ''
+              items = filtrados
+              print(f"Componentes alterados: {[i['app'] for i in items] or 'nenhum'} (de {antes}).")
+
+          for i in items:
+              i.pop('ci_paths', None); i.pop('migrate_paths', None); i.pop('dockerfile', None)
+
+          out.write(f"matrix={json.dumps({'include': items}) if items else ''}\n")
           migracoes = [i for i in items if i['migrate_check']]
           out.write(f"migracoes={json.dumps({'include': migracoes}) if migracoes else ''}\n")
           print(json.dumps({'include': items}, indent=2))
@@ -144,6 +245,8 @@ jobs:
   build:
     name: Build • ${{ matrix.componente }} (${{ matrix.tecnologia }})
     needs: setup
+    # Matriz vazia (v11): push que nao mexeu em nenhum componente.
+    if: needs.setup.outputs.matrix != ''
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
