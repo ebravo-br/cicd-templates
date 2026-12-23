@@ -29,10 +29,10 @@ on:
         required: false
         default: ec2
       deploy_apps:
-        description: 'Componentes a fazer rollback (monorepo): ambos | api | web'
+        description: 'Componentes a fazer rollback (monorepo): todos, ou a lista separada por virgula (ex.: api,web). "ambos" ainda e aceito e equivale a todos.'
         type: string
         required: false
-        default: ambos
+        default: todos
     secrets:
       # Opcionais desde o v2: com OIDC nao existem access keys, e so o
       # caminho `ec2` usa SSH. Ver V6 em ebravo-br/ebravo-infra, docs/05.
@@ -133,7 +133,12 @@ jobs:
               declarados = componentes_declarados(cfg)
               if not declarados:
                   print('::error::monorepo: true mas nenhum componente declarado em .github/pipeline.yml', file=sys.stderr); sys.exit(1)
-              deploy_apps_raw = os.environ.get('DEPLOY_APPS', 'ambos').strip().lower()
+              deploy_apps_raw = os.environ.get('DEPLOY_APPS', 'todos').strip().lower()
+              # v11: os stubs de monorepo usam um checkbox por componente e mandam
+              # `nenhum` quando nada foi marcado. Vazio continua valendo "todos"
+              # (compatibilidade), entao o caso precisa de valor proprio.
+              if deploy_apps_raw == 'nenhum':
+                  print('::error::Nenhum componente marcado. Marque ao menos um (api, web, ...) no disparo.', file=sys.stderr); sys.exit(1)
               if deploy_apps_raw in ('', 'ambos', 'todos'):
                   deploy_apps = set(declarados)
               else:

@@ -52,10 +52,10 @@ on:
         required: false
         default: ec2
       deploy_apps:
-        description: 'Componentes a deployar (monorepo): ambos | api | web'
+        description: 'Componentes a deployar (monorepo): todos, ou a lista separada por virgula (ex.: api,web). "ambos" ainda e aceito e equivale a todos.'
         type: string
         required: false
-        default: ambos
+        default: todos
       # Libera o deploy quando a checagem de migration encontra comando que
       # apaga ou altera dado (ver o passo "Checagem de migration destrutiva").
       # Stub que nao declara este input nunca libera: o deploy para e explica.
@@ -212,7 +212,12 @@ jobs:
               declarados = componentes_declarados(cfg)
               if not declarados:
                   print('::error::monorepo: true mas nenhum componente declarado em .github/pipeline.yml', file=sys.stderr); sys.exit(1)
-              deploy_apps_raw = os.environ.get('DEPLOY_APPS', 'ambos').strip().lower()
+              deploy_apps_raw = os.environ.get('DEPLOY_APPS', 'todos').strip().lower()
+              # v11: os stubs de monorepo usam um checkbox por componente e mandam
+              # `nenhum` quando nada foi marcado. Vazio continua valendo "todos"
+              # (compatibilidade), entao o caso precisa de valor proprio.
+              if deploy_apps_raw == 'nenhum':
+                  print('::error::Nenhum componente marcado. Marque ao menos um (api, web, ...) no disparo.', file=sys.stderr); sys.exit(1)
               if deploy_apps_raw in ('', 'ambos', 'todos'):
                   deploy_apps = set(declarados)
               else:
@@ -787,6 +792,10 @@ jobs:
       - id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
+      # Builder com driver docker-container: e o que exporta cache de camadas
+      # para um registry (o driver padrao "docker" nao exporta).
+      - uses: docker/setup-buildx-action@v3
+
       - name: Build & Push imagem -> ECR
         env:
           REGISTRY:   ${{ steps.ecr.outputs.registry }}
@@ -800,17 +809,28 @@ jobs:
           aws ecr describe-repositories --repository-names "$REPO" >/dev/null 2>&1 \
             || aws ecr create-repository --repository-name "$REPO" --image-scanning-configuration scanOnPush=true >/dev/null
           IMG="$REGISTRY/$REPO:$NEW"
-          docker build -f "$DOCKERFILE" --build-arg ENV_TARGET="$ENV_TARGET" -t "$IMG" "$CONTEXT"
-          docker push "$IMG"
+          # Cache de camadas no proprio ECR (v11), uma tag por ambiente porque
+          # o ENV_TARGET muda o build. Sem cache, cada deploy refazia `npm ci`
+          # e o build inteiro: 6-10 min por componente, 1.179 min/mes so no
+          # ebcare em dez/2026. A tag `buildcache-*` precisa ser MUTAVEL no
+          # repositorio (excecao na imutabilidade, como a `latest`).
+          # ignore-error: cache que nao grava (permissao, tag imutavel) nao
+          # derruba o deploy -- so deixa o proximo sem cache.
+          CACHE="$REGISTRY/$REPO:buildcache-$ENV_TARGET"
+          docker buildx build -f "$DOCKERFILE" --build-arg ENV_TARGET="$ENV_TARGET" -t "$IMG" \
+            --cache-from "type=registry,ref=$CACHE" \
+            --cache-to "type=registry,ref=$CACHE,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
+            --provenance=false --push "$CONTEXT"
           if [ "$ENV_TARGET" = "producao" ]; then
-            docker tag "$IMG" "$REGISTRY/$REPO:latest"
             # Repos ECR com tag imutavel nao permitem sobrescrever 'latest'.
             # Removemos a tag antiga (se existir) e re-empurramos para a nova imagem:
             # em repo mutavel e inofensivo; em imutavel, destrava o push.
             # A imagem antiga permanece (ainda referenciada pela sua tag de versao).
             aws ecr batch-delete-image --repository-name "$REPO" \
               --image-ids imageTag=latest >/dev/null 2>&1 || true
-            docker push "$REGISTRY/$REPO:latest"
+            # A imagem nao fica no daemon local (buildx --push): a `latest`
+            # aponta para o manifesto ja publicado, sem rebuild.
+            docker buildx imagetools create -t "$REGISTRY/$REPO:latest" "$IMG"
           fi
           echo "IMAGE_URI=$IMG" >> "$GITHUB_ENV"
 

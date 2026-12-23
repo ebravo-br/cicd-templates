@@ -14,7 +14,7 @@ que chamam os reusable workflows de `ebravo-br/cicd-templates@v1`.
 Quando `monorepo: true`, o job `setup` itera as chaves `api`/`web` do `pipeline.yml` e resolve
 por app: `context: apps/<app>`, `version_file: apps/<app>/{pom.xml|package.json|pyproject.toml}`
 e `dockerfile: infra/docker/<app>/Dockerfile`. O `cd.yml`/`rollback.yml` aceitam
-`deploy_apps: ambos | api | web`. **A esteira não muda — só o layout do repo destino.**
+`deploy_apps` (um checkbox por componente desde a `v11`; ver Passo 5). **A esteira não muda — só o layout do repo destino.**
 
 ## Input: $ARGUMENTS
 
@@ -149,8 +149,26 @@ web:
 
 ### Passo 5 — Wrappers `.github/workflows/` (6 arquivos)
 
-Todos apontam para `ebravo-br/cicd-templates@v1`. `deploy.yml` e `rollback.yml` **precisam** do
-input `deploy_apps: [ambos, api, web]` (monorepo).
+Todos apontam para `ebravo-br/cicd-templates@v11` (ou a tag mais recente). `deploy.yml` e `rollback.yml`
+**precisam** de **um checkbox por componente** (inputs `boolean`) e de montar o `deploy_apps` a partir deles,
+mandando `nenhum` quando nada é marcado (o `cd.yml` recusa com mensagem clara). Modelo, para api + web:
+
+```yaml
+      api:
+        description: 'Deploy da API'
+        type: boolean
+        default: true
+      web:
+        description: 'Deploy do web'
+        type: boolean
+        default: true
+# ...
+    with:
+      deploy_apps: ${{ (inputs.api || inputs.web) && format('{0}{1}', inputs.api && 'api,' || '', inputs.web && 'web' || '') || 'nenhum' }}
+```
+
+Componente a mais (ex.: worker) = mais um checkbox e mais um `{N}` no `format`. Componente que muda
+pouco nasce com `default: false`.
 
 **Regra cross-org de secrets:**
 - **org = ebravo-br** → `secrets: inherit` (mesma org do cicd-templates).
@@ -163,7 +181,7 @@ inputs `target_env`/`deploy_platform`/`deploy_apps`), `rollback.yml` (idem + `im
 `branch-naming.yml` (`on: create`), `issue-epic.yml` (`on: issues opened`),
 `project-automation.yml` (`on: pull_request opened/closed`). Cabeçalho `# >>> NAO EDITE ESTE ARQUIVO <<<`.
 Templates completos: ver `.claude/commands/setup-pipeline-tramar.md` (Passos 2–3d) — apenas
-adicionar o input/passagem de `deploy_apps` em deploy/rollback.
+adicionar os checkboxes e a passagem de `deploy_apps` em deploy/rollback (modelo acima).
 
 Adicionar um `README.md` na raiz descrevendo a estrutura. Commit final.
 
