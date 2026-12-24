@@ -637,7 +637,24 @@ jobs:
       - name: Build — Node.js / Angular
         if: matrix.tecnologia == 'nodejs' || matrix.tecnologia == 'angular' || matrix.tecnologia == 'react'
         working-directory: ${{ matrix.context }}
+        env:
+          DOCKERFILE: ${{ matrix.dockerfile }}
         run: |
+          # v13: pula o build no runner quando a imagem nao usa o resultado
+          # dele -- o Dockerfile builda por conta propria (RUN npm ci / npm run
+          # build / yarn / pnpm / ng build) e nao copia artefato do contexto
+          # (dist/, build/, .next/, www/). Era ~1,6 min jogado fora por
+          # componente em cada deploy do ebcare. Os webs Angular que so copiam
+          # o dist/ para o nginx (datapat, ebdocs, atos, pedidos...) continuam
+          # buildando aqui. O CI segue buildando tudo: o gate de compilacao
+          # nao muda.
+          DF="$GITHUB_WORKSPACE/$DOCKERFILE"
+          if [ -f "$DF" ] \
+             && grep -qE '^\s*RUN .*(npm (ci|install|run)|yarn|pnpm|ng build)' "$DF" \
+             && ! grep -qE '^\s*COPY +[^-].*(dist|build|\.next|www)(/|\s|$)' "$DF"; then
+            echo "Dockerfile ($DOCKERFILE) builda a aplicacao e nao copia artefato do contexto: build no runner dispensado."
+            exit 0
+          fi
           if [ -f package-lock.json ]; then npm ci  --legacy-peer-deps
           else                              npm install --legacy-peer-deps; fi
           if   npm run | grep -qE '^\s+build-dev'   && [ "${{ inputs.target_env }}" = "desenvolvimento" ]; then
