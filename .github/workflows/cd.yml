@@ -792,10 +792,6 @@ jobs:
       - id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      # Builder com driver docker-container: e o que exporta cache de camadas
-      # para um registry (o driver padrao "docker" nao exporta).
-      - uses: docker/setup-buildx-action@v3
-
       - name: Build & Push imagem -> ECR
         env:
           REGISTRY:   ${{ steps.ecr.outputs.registry }}
@@ -809,18 +805,12 @@ jobs:
           aws ecr describe-repositories --repository-names "$REPO" >/dev/null 2>&1 \
             || aws ecr create-repository --repository-name "$REPO" --image-scanning-configuration scanOnPush=true >/dev/null
           IMG="$REGISTRY/$REPO:$NEW"
-          # Cache de camadas no proprio ECR (v11), uma tag por ambiente porque
-          # o ENV_TARGET muda o build. Sem cache, cada deploy refazia `npm ci`
-          # e o build inteiro: 6-10 min por componente, 1.179 min/mes so no
-          # ebcare em dez/2026. A tag `buildcache-*` precisa ser MUTAVEL no
-          # repositorio (excecao na imutabilidade, como a `latest`).
-          # ignore-error: cache que nao grava (permissao, tag imutavel) nao
-          # derruba o deploy -- so deixa o proximo sem cache.
-          CACHE="$REGISTRY/$REPO:buildcache-$ENV_TARGET"
-          docker buildx build -f "$DOCKERFILE" --build-arg ENV_TARGET="$ENV_TARGET" -t "$IMG" \
-            --cache-from "type=registry,ref=$CACHE" \
-            --cache-to "type=registry,ref=$CACHE,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true" \
-            --provenance=false --push "$CONTEXT"
+          # v12: sem cache de camadas. O cache no ECR da v11 quase nao acertava
+          # (1 camada reaproveitada em deploys seguidos com a mesma base) e
+          # gravar custava 57-106 s por componente: o deploy ficou ~2 min mais
+          # lento. Ver ebravo-infra docs/contexto/esteira-cicd.md.
+          docker build -f "$DOCKERFILE" --build-arg ENV_TARGET="$ENV_TARGET" -t "$IMG" "$CONTEXT"
+          docker push "$IMG"
           if [ "$ENV_TARGET" = "producao" ]; then
             # Repos ECR com tag imutavel nao permitem sobrescrever 'latest'.
             # Removemos a tag antiga (se existir) e re-empurramos para a nova imagem:
@@ -828,9 +818,8 @@ jobs:
             # A imagem antiga permanece (ainda referenciada pela sua tag de versao).
             aws ecr batch-delete-image --repository-name "$REPO" \
               --image-ids imageTag=latest >/dev/null 2>&1 || true
-            # A imagem nao fica no daemon local (buildx --push): a `latest`
-            # aponta para o manifesto ja publicado, sem rebuild.
-            docker buildx imagetools create -t "$REGISTRY/$REPO:latest" "$IMG"
+            docker tag "$IMG" "$REGISTRY/$REPO:latest"
+            docker push "$REGISTRY/$REPO:latest"
           fi
           echo "IMAGE_URI=$IMG" >> "$GITHUB_ENV"
 

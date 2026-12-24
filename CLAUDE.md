@@ -122,7 +122,7 @@ Os reusable `ci.yml` / `cd.yml` / `rollback.yml` são **monorepo-aware**. Com `m
 
 **Desde a `v11`:**
 - **CI por componente:** em monorepo, o `ci.yml` só builda o componente cujo `context` (ou Dockerfile) mudou no push, e só roda as migrations quando mudou `<context>/prisma/` ou o `package.json`/lock do context. Builda tudo quando não há diff (branch nova, force-push), em push na `main` ou quando muda arquivo compartilhado (`.github/`, raiz). `ci_paths` e `migrate_paths` no bloco do componente substituem os caminhos padrão.
-- **Cache de camadas no deploy:** o `cd.yml` builda com `buildx` e cache no ECR, na tag `buildcache-<ambiente>`. Essa tag precisa ser **mutável** no repositório ECR (exceção na imutabilidade, como a `latest`).
+- **Cache de camadas no deploy (só na `v11`, removido na `v12`):** o `cd.yml` buildava com `buildx` e cache no ECR (`buildcache-<ambiente>`). Medido no ebcare: o cache quase não acertava e gravá-lo custava 57–106 s por componente, deixando o deploy ~2 min **mais lento**. A `v12` volta ao `docker build` da `v10`. Não usar a `v11` em repositório novo.
 - **Checkboxes no disparo:** os stubs de monorepo trocam o combo `deploy_apps` por um checkbox por componente e mandam `nenhum` quando nada é marcado (modelo na skill `migrate-to-monorepo`).
 
 Motivo: em dez/2026 a org passou dos 3.000 min/mês de Actions; o ebcare sozinho gastava 1.963 min no CI e 1.179 nos deploys. Em produção, a tag/release de cada app é prefixada: `{app}/{versao}` (ex.: `api/1.97.0`, `web/1.92.0`).
