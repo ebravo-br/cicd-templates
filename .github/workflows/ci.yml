@@ -358,8 +358,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Banco de shadow
-        run: mysql -h 127.0.0.1 -uroot -pci -e 'CREATE DATABASE shadow'
+      # sql_mode igual ao do Aurora de producao (parameter group padrao do
+      # aurora-mysql8.0: so IGNORE_SPACE, sem STRICT_TRANS_TABLES). O mysql:8.0
+      # sobe estrito, e o estrito aceita DDL que o Aurora recusa: em
+      # 2026-12-28 uma migration do ebcare com MODIFY ... NOT NULL,
+      # ALGORITHM=INPLACE passou no CI e quebrou em producao com o erro 1846
+      # ("cannot silently convert NULL values, as required in this SQL_MODE").
+      # O services nao aceita argumentos do mysqld, entao entra por SET GLOBAL,
+      # antes de qualquer conexao das migrations.
+      - name: Banco de shadow e sql_mode do Aurora
+        env:
+          SQL_MODE: IGNORE_SPACE
+        run: |
+          mysql -h 127.0.0.1 -uroot -pci -e "CREATE DATABASE shadow; SET GLOBAL sql_mode='$SQL_MODE'"
+          mysql -h 127.0.0.1 -uroot -pci -N -e "SELECT CONCAT('sql_mode: ', @@GLOBAL.sql_mode)"
 
       # ---- Node --------------------------------------------------------
       - if: matrix.tecnologia == 'nodejs' || matrix.tecnologia == 'angular' || matrix.tecnologia == 'react'
